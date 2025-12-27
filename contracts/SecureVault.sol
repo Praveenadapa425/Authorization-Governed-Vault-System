@@ -1,69 +1,54 @@
 // SPDX-License-Identifier: MIT
+pragma solidity ^0.8.24;
 
-pragma solidity ^0.8.20;
+import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
+import {AuthorizationManager} from "./AuthorizationManager.sol";
 
-interface IAuthorizationManager {
-    function verifyAuthorization(
-        address vault,
-        address recipient,
-        uint256 amount,
-        uint256 nonce,
-        bytes calldata signature
-    ) external returns (bool);
-}
+// SecureVault holds ETH and delegates withdrawal authorization to AuthorizationManager.
+contract SecureVault is ReentrancyGuard {
+    AuthorizationManager public immutable authorizationManager;
 
-contract SecureVault {
-    IAuthorizationManager public immutable authManager;
-    
-    // Track total balance to ensure it never goes negative
-    uint256 private _totalBalance;
+    uint256 public totalDeposited;
+    uint256 public totalWithdrawn;
 
     event Deposit(address indexed from, uint256 amount);
-    event Withdrawal(address indexed to, uint256 amount);
+    event Withdrawal(address indexed recipient, uint256 amount, bytes32 indexed authorizationHash);
 
-    constructor(address _authManager) {
-        require(_authManager != address(0), "Invalid auth manager");
-        authManager = IAuthorizationManager(_authManager);
+    error ZeroDeposit();
+    error ZeroRecipient();
+    error ZeroAmount();
+    error AuthorizationFailed();
+    error InsufficientVaultFunds();
+
+    constructor(AuthorizationManager authorizationManager_) {
+        authorizationManager = authorizationManager_;
     }
 
     receive() external payable {
-        _totalBalance += msg.value;
+        if (msg.value == 0) revert ZeroDeposit();
+        totalDeposited += msg.value;
         emit Deposit(msg.sender, msg.value);
     }
 
     function withdraw(
-        address recipient,
-        uint256 amount,
-        uint256 nonce,
+        AuthorizationManager.Authorization calldata auth,
         bytes calldata signature
-    ) external {
-        require(amount > 0, "Amount must be greater than 0");
-        require(_totalBalance >= amount, "Insufficient vault balance");
+    ) external nonReentrant {
+        if (auth.vault != address(this)) revert AuthorizationFailed();
+        if (auth.recipient == address(0)) revert ZeroRecipient();
+        if (auth.amount == 0) revert ZeroAmount();
 
-        bool ok = authManager.verifyAuthorization(
-            address(this),
-            recipient,
-            amount,
-            nonce,
-            signature
-        );
-        require(ok, "Authorization failed");
+        bool ok = authorizationManager.verifyAuthorization(auth, signature);
+        if (!ok) revert AuthorizationFailed();
 
-        // Update state before transfer to prevent re-entrancy
-        _totalBalance -= amount;
+        if (address(this).balance < auth.amount) revert InsufficientVaultFunds();
 
-        (bool sent, ) = recipient.call{value: amount}("");
-        require(sent, "Transfer failed");
+        totalWithdrawn += auth.amount;
 
-        emit Withdrawal(recipient, amount);
-    }
-    
-    // Getter functions for observability
-    function getTotalBalance() external view returns (uint256) {
-        return _totalBalance;
-    }
-    
-    function getContractBalance() external view returns (uint256) {
-        return address(this).balance;
+        (bool success, ) = auth.recipient.call{value: auth.amount}("");
+        if (!success) revert AuthorizationFailed();
+
+        bytes32 authHash = authorizationManager.computeAuthorizationHash(auth);
+        emit Withdrawal(auth.recipient, auth.amount, authHash);
     }
 }

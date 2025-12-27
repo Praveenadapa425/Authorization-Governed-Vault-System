@@ -1,0 +1,16 @@
+node_modules
+.git
+.cache
+artifacts
+deployment
+tests
+*.md
+*.log
+.DS_Store
+.vscode
+.idea
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+coverage
+.nyc_output

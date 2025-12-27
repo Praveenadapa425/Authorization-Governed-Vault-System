@@ -1,104 +1,129 @@
 # Authorization-Governed Vault System
 
+A secure vault system with authorization-governed withdrawals, designed to separate asset custody and permission validation across multiple on-chain components.
+
 ## Overview
 
-This project implements a secure vault system where fund movement is permitted only after an explicit authorization flow is validated on-chain. The system consists of two smart contracts:
+This system consists of two smart contracts:
+- `SecureVault.sol`: Holds and transfers funds
+- `AuthorizationManager.sol`: Validates withdrawal permissions from off-chain coordination
 
-1. **SecureVault**: Holds and transfers funds
-2. **AuthorizationManager**: Validates withdrawal permissions
-
-The architecture intentionally separates asset custody from permission validation to reduce risk and improve security.
+The architecture ensures that permissions are enforced exactly once, state transitions remain correct under unexpected execution paths, and the system behaves deterministically even when multiple actions are composed together.
 
 ## Architecture
 
 ### SecureVault Contract
 - Accepts deposits of native blockchain currency
-- Executes withdrawals only after authorization confirmation
-- Maintains internal accounting to ensure vault balance never becomes negative
-- Relies exclusively on AuthorizationManager for permission validation
+- Delegates withdrawal authorization to the AuthorizationManager
+- Executes withdrawals only after confirmation from the AuthorizationManager
+- Maintains internal accounting for deposits and withdrawals
 
 ### AuthorizationManager Contract
-- Validates withdrawal permissions originating from off-chain coordination
-- Tracks authorization usage to prevent replay attacks
-- Provides a verification interface for the vault contract
-- Implements exactly-once semantics for authorizations
+- Validates withdrawal permissions using cryptographic signatures
+- Tracks whether an authorization has already been consumed
+- Ensures each authorization is valid for exactly one successful state transition
+- Binds permissions tightly to contextual parameters (vault address, recipient, amount, chain ID)
 
-## Authorization Design
+## Features
 
-Each authorization must be bound to:
-- A specific vault instance
-- A specific blockchain network
-- A specific recipient
-- A specific withdrawal amount
-- A unique authorization identifier
+- **Exactly-once execution**: Each authorization can only be used once
+- **Replay protection**: Authorizations are bound to specific network, vault, and recipient
+- **Re-entrancy protection**: Vault contract uses OpenZeppelin's ReentrancyGuard
+- **Event emission**: All significant state changes emit events for observability
+- **Deterministic behavior**: System behaves consistently under adversarial conditions
 
-The system enforces replay protection by maintaining a mapping of consumed authorizations and marking each authorization as used after successful validation.
+## Setup and Deployment
 
-## Security Guarantees
+### Prerequisites
+- Docker
+- Docker Compose
 
-- Each authorization is valid for exactly one successful state transition
-- State updates occur before value transfers to prevent re-entrancy attacks
-- The vault contract does not perform cryptographic signature verification itself
-- Unauthorized callers cannot influence privileged state transitions
-- Initialization logic cannot be executed more than once
+### Running the System
 
-## Usage
-
-### Running with Docker
+1. Clone the repository
+2. Run the system using Docker Compose:
 
 ```bash
 docker-compose up --build
 ```
 
 This will:
-1. Start a local blockchain node
-2. Deploy the AuthorizationManager contract
-3. Deploy the SecureVault contract
-4. Output deployed contract addresses
+- Start a local blockchain node
+- Deploy the AuthorizationManager contract
+- Deploy the SecureVault contract
+- Configure the contracts to work together
+- Output the deployed contract addresses
 
-### Running Locally
+### Manual Testing
 
-1. Install dependencies:
-```bash
-npm install
-```
+Alternatively, you can run the system manually:
 
-2. Start a local node:
+1. Start a local blockchain:
 ```bash
 npx hardhat node
 ```
 
-3. In another terminal, deploy the contracts:
+2. In another terminal, deploy the contracts:
 ```bash
 npx hardhat run scripts/deploy.js --network localhost
 ```
 
-### Testing
-
-Run the test suite:
+3. Run the tests:
 ```bash
 npm test
 ```
 
-## Events
+## Authorization Flow
 
-The system emits events for observability:
-- `Deposit`: Emitted when funds are deposited
-- `Withdrawal`: Emitted when funds are withdrawn
-- `AuthorizationVerified`: Emitted when an authorization is successfully validated
-- `AuthorizationFailed`: Emitted when an authorization validation fails
-- `AuthorizationConsumed`: Emitted when an authorization is marked as used
+1. Off-chain coordinator generates an authorization with:
+   - Target vault address
+   - Recipient address
+   - Withdrawal amount
+   - Nonce for uniqueness
+   - Chain ID for replay protection
 
-## Known Limitations
+2. Coordinator signs the authorization with a private key
 
-- The current implementation uses a simplified signature verification mechanism. In a production environment, proper cryptographic signature verification would be implemented.
-- The system assumes a trusted off-chain coordinator generates valid authorizations.
+3. User submits the signed authorization to the vault contract
 
-## Design Rationale
+4. Vault contract calls the AuthorizationManager to verify:
+   - Signature authenticity
+   - Authorization uniqueness (not already consumed)
+   - Chain ID match
+   - Vault address match
 
-The separation of concerns between the vault and authorization manager contracts ensures that:
-1. The vault contract remains focused on fund custody and transfer
-2. Authorization logic can be updated independently if needed
-3. The attack surface is reduced by specializing each contract's responsibilities
+5. If verification passes, the AuthorizationManager marks the authorization as consumed and returns success
 
-The replay protection mechanism ensures that each authorization can only be used once, preventing double-spending attacks where an authorization could be reused multiple times.
+6. Vault contract executes the withdrawal and updates internal accounting
+
+## Security Guarantees
+
+- **No double-spending**: Each authorization can only be consumed once
+- **Network isolation**: Authorizations are bound to specific chain IDs
+- **Contract binding**: Authorizations are bound to specific vault instances
+- **Signature verification**: Only authorizations signed by the trusted signer are accepted
+- **Balance protection**: Vault balance never goes negative
+
+## Testing
+
+The system includes comprehensive tests in `tests/system.spec.js` that verify:
+- Successful deposits and tracking
+- Valid authorized withdrawals
+- Prevention of reused authorizations
+- Rejection of invalid signatures
+- Protection against wrong vault addresses
+- Chain ID validation
+- Insufficient balance protection
+
+Run the tests with:
+```bash
+npm test
+```
+
+## Docker Configuration
+
+The system is fully containerized with:
+- A blockchain service running Hardhat node
+- A deployer service that deploys and configures the contracts
+- Proper networking between services
+- Port mapping for external access

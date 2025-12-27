@@ -1,69 +1,76 @@
 // SPDX-License-Identifier: MIT
+pragma solidity ^0.8.24;
 
-pragma solidity ^0.8.20;
+import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
+import {MessageHashUtils} from "@openzeppelin/contracts/utils/cryptography/MessageHashUtils.sol";
 
+// AuthorizationManager validates single-use withdrawal authorizations produced off-chain.
 contract AuthorizationManager {
-    address public immutable authorizer;
+    using ECDSA for bytes32;
+
+    struct Authorization {
+        address vault;
+        address recipient;
+        uint256 amount;
+        uint256 nonce;
+        uint256 chainId;
+    }
+
+    address public immutable signer; // trusted off-chain signer
+    address public immutable owner;  // deployer who can set the vault once
+    address public vault;
+    bool public vaultSet;
+
     mapping(bytes32 => bool) public consumed;
 
-    event AuthorizationConsumed(bytes32 indexed authHash);
+    event VaultConfigured(address indexed vault);
+    event AuthorizationUsed(bytes32 indexed authHash, address indexed vault, address indexed recipient, uint256 amount);
 
-    constructor(address _authorizer) {
-        require(_authorizer != address(0), "Invalid authorizer");
-        authorizer = _authorizer;
+    error CallerNotOwner();
+    error CallerNotVault();
+    error VaultAlreadySet();
+    error InvalidVault();
+    error AuthorizationConsumed();
+    error InvalidSignature();
+    error ChainIdMismatch();
+
+    constructor(address signer_) {
+        if (signer_ == address(0)) revert InvalidSignature();
+        signer = signer_;
+        owner = msg.sender;
     }
 
-    function verifyAuthorization(
-        address vault,
-        address recipient,
-        uint256 amount,
-        uint256 nonce,
-        bytes calldata signature
-    ) external returns (bool) {
-        bytes32 authHash = keccak256(
-            abi.encodePacked(
-                block.chainid,
-                vault,
-                recipient,
-                amount,
-                nonce
-            )
-        );
+    function setVault(address vault_) external {
+        if (msg.sender != owner) revert CallerNotOwner();
+        if (vaultSet) revert VaultAlreadySet();
+        if (vault_ == address(0)) revert InvalidVault();
+        vault = vault_;
+        vaultSet = true;
+        emit VaultConfigured(vault_);
+    }
 
-        require(!consumed[authHash], "Authorization already used");
+    function computeAuthorizationHash(Authorization calldata auth) public pure returns (bytes32) {
+        return keccak256(abi.encode(auth.vault, auth.recipient, auth.amount, auth.nonce, auth.chainId));
+    }
 
-        bytes32 ethSigned = keccak256(
-            abi.encodePacked(
-                "\x19Ethereum Signed Message:\n32",
-                authHash
-            )
-        );
+    function verifyAuthorization(Authorization calldata auth, bytes calldata signature) external returns (bool) {
+        if (!vaultSet || msg.sender != vault) revert CallerNotVault();
+        if (auth.vault != vault) revert InvalidVault();
+        if (auth.chainId != block.chainid) revert ChainIdMismatch();
 
-        (bytes32 r, bytes32 s, uint8 v) = _split(signature);
-        address recovered = ecrecover(ethSigned, v, r, s);
+        bytes32 authHash = computeAuthorizationHash(auth);
+        if (consumed[authHash]) revert AuthorizationConsumed();
 
-        require(recovered == authorizer, "Invalid signature");
+        bytes32 messageHash = MessageHashUtils.toEthSignedMessageHash(authHash);
+        address recovered = ECDSA.recover(messageHash, signature);
+        if (recovered != signer) revert InvalidSignature();
 
         consumed[authHash] = true;
-        emit AuthorizationConsumed(authHash);
-
+        emit AuthorizationUsed(authHash, auth.vault, auth.recipient, auth.amount);
         return true;
     }
-    
-    function isAuthorizationUsed(bytes32 authHash) external view returns (bool) {
-        return consumed[authHash];
-    }
 
-    function _split(bytes calldata sig)
-        internal
-        pure
-        returns (bytes32 r, bytes32 s, uint8 v)
-    {
-        require(sig.length == 65, "Invalid signature length");
-        assembly {
-            r := calldataload(sig.offset)
-            s := calldataload(add(sig.offset, 32))
-            v := byte(0, calldataload(add(sig.offset, 64)))
-        }
+    function isConsumed(bytes32 authHash) external view returns (bool) {
+        return consumed[authHash];
     }
 }

@@ -1,50 +1,48 @@
-const { ethers } = require("hardhat");
+const fs = require("fs");
+const path = require("path");
+const hre = require("hardhat");
 
 async function main() {
-  console.log("Starting deployment...");
-  
-  // Get the deployer account
-  const [deployer] = await ethers.getSigners();
-  console.log("Deploying contracts with account:", await deployer.getAddress());
-  console.log("Account balance:", (await deployer.provider.getBalance(await deployer.getAddress())).toString());
+  const [deployer] = await hre.ethers.getSigners();
+  const signerAddress = process.env.AUTH_SIGNER || process.env.SIGNER_ADDRESS || deployer.address;
 
-  // Deploy AuthorizationManager first
-  console.log("Deploying AuthorizationManager...");
-  const AuthorizationManager = await ethers.getContractFactory("AuthorizationManager");
-  const authorizationManager = await AuthorizationManager.deploy(await deployer.getAddress());
+  console.log("Deployer:", deployer.address);
+  console.log("Auth signer:", signerAddress);
+
+  const AuthorizationManager = await hre.ethers.getContractFactory("AuthorizationManager");
+  const authorizationManager = await AuthorizationManager.deploy(signerAddress);
   await authorizationManager.waitForDeployment();
-  console.log("AuthorizationManager deployed to:", await authorizationManager.getAddress());
 
-  // Deploy SecureVault with the AuthorizationManager address
-  console.log("Deploying SecureVault...");
-  const SecureVault = await ethers.getContractFactory("SecureVault");
-  const secureVault = await SecureVault.deploy(await authorizationManager.getAddress());
+  const SecureVault = await hre.ethers.getContractFactory("SecureVault");
+  const secureVault = await SecureVault.deploy(authorizationManager.target);
   await secureVault.waitForDeployment();
-  console.log("SecureVault deployed to:", await secureVault.getAddress());
 
-  // Log deployment information
-  console.log("\n--- Deployment Complete ---");
-  console.log("AuthorizationManager Address:", await authorizationManager.getAddress());
-  console.log("SecureVault Address:", await secureVault.getAddress());
-  console.log("Network:", await deployer.provider.getNetwork());
-  
-  // Write deployment info to a file for docker-compose to access
-  const fs = require("fs");
-  const deploymentInfo = {
-    authorizationManager: await authorizationManager.getAddress(),
-    secureVault: await secureVault.getAddress(),
-    deployer: await deployer.getAddress(),
-    authorizer: await deployer.getAddress(), // The authorizer is the deployer
-    timestamp: new Date().toISOString()
+  const setVaultTx = await authorizationManager.setVault(secureVault.target);
+  await setVaultTx.wait();
+
+  const network = await hre.ethers.provider.getNetwork();
+
+  const deployment = {
+    network: {
+      name: hre.network.name,
+      chainId: Number(network.chainId)
+    },
+    deployer: deployer.address,
+    signer: signerAddress,
+    authorizationManager: authorizationManager.target,
+    secureVault: secureVault.target
   };
-  
-  fs.writeFileSync("./deployment.json", JSON.stringify(deploymentInfo, null, 2));
-  console.log("Deployment info written to deployment.json");
+
+  const outDir = path.join(__dirname, "..", "deployment");
+  fs.mkdirSync(outDir, { recursive: true });
+  fs.writeFileSync(path.join(outDir, "deployment.json"), JSON.stringify(deployment, null, 2));
+
+  console.log("AuthorizationManager:", authorizationManager.target);
+  console.log("SecureVault:", secureVault.target);
+  console.log("Deployment saved to deployment/deployment.json");
 }
 
-main()
-  .then(() => process.exit(0))
-  .catch((error) => {
-    console.error(error);
-    process.exit(1);
-  });
+main().catch((err) => {
+  console.error(err);
+  process.exitCode = 1;
+});

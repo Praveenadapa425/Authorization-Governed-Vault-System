@@ -1,19 +1,18 @@
 #!/bin/sh
 
-# Exit on any error
-set -e
+# Start the Hardhat node in the background
+npx hardhat node > /tmp/hardhat.log 2>&1 &
 
-echo "Starting local blockchain node..."
-npx hardhat node &
-HARDHAT_PID=$!
+# Wait for the node to be ready
+echo "Waiting for Hardhat node to start..."
+while ! nc -z localhost 8545; do
+  sleep 1
+done
 
-# Wait a bit for the node to start
-sleep 5
+echo "Hardhat node is ready. Starting deployment..."
 
-echo "Deploying contracts..."
+# Deploy the contracts
 npx hardhat run scripts/deploy.js --network localhost
 
-echo "Deployment completed!"
-
 # Keep the container running
-wait $HARDHAT_PID
+tail -f /tmp/hardhat.log

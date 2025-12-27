@@ -1,115 +1,183 @@
 const { expect } = require("chai");
 const { ethers } = require("hardhat");
 
-describe("Authorization-Governed Vault System", function () {
+// Import and initialize Hardhat's chai matchers
+require("@nomicfoundation/hardhat-chai-matchers");
+
+function buildAuthHash(auth) {
+  const encoded = ethers.AbiCoder.defaultAbiCoder().encode(
+    ["address", "address", "uint256", "uint256", "uint256"],
+    [auth.vault, auth.recipient, auth.amount, auth.nonce, auth.chainId]
+  );
+  return ethers.keccak256(encoded);
+}
+
+async function signAuthorization(auth, signer) {
+  const hash = buildAuthHash(auth);
+  return signer.signMessage(ethers.getBytes(hash));
+}
+
+describe("Authorization-governed vault", function () {
+  let deployer;
+  let recipient;
+  let signer;
   let authorizationManager;
-  let secureVault;
-  let owner;
-  let user1;
-  let user2;
+  let vault;
 
-  beforeEach(async function () {
-    [owner, user1, user2] = await ethers.getSigners();
-
-    // Deploy AuthorizationManager
+  beforeEach(async () => {
+    [deployer, recipient, signer] = await ethers.getSigners();
     const AuthorizationManager = await ethers.getContractFactory("AuthorizationManager");
-    authorizationManager = await AuthorizationManager.deploy(owner.address);
-    await authorizationManager.waitForDeployment();
-
-    // Deploy SecureVault with AuthorizationManager
+    authorizationManager = await AuthorizationManager.deploy(signer.address);
     const SecureVault = await ethers.getContractFactory("SecureVault");
-    secureVault = await SecureVault.deploy(await authorizationManager.getAddress());
-    await secureVault.waitForDeployment();
+    vault = await SecureVault.deploy(authorizationManager.target);
+    await authorizationManager.setVault(vault.target);
   });
 
-  describe("allows withdrawal with valid authorization", function () {
-    it("Should allow withdrawal with valid authorization", async function () {
-      // Fund the vault first
-      const vaultFunding = ethers.parseEther("5.0");
-      await owner.sendTransaction({
-        to: await secureVault.getAddress(),
-        value: vaultFunding
-      });
+  it("tracks deposits", async () => {
+    const depositValue = ethers.parseEther("1");
+    await expect(
+      deployer.sendTransaction({ to: vault.target, value: depositValue })
+    ).to.changeEtherBalances([deployer, vault], [depositValue * -1n, depositValue]);
 
-      // Prepare authorization parameters
-      const withdrawalAmount = ethers.parseEther("1.0");
-      const recipient = user1.address;
-      const nonce = 1;
-      
-      // Create a proper signature by the authorizer (owner)
-      const chainId = await ethers.provider.getNetwork().then(net => net.chainId);
-      const vaultAddress = await secureVault.getAddress();
-      
-      // Create the message hash that would be signed
-      const messageHash = ethers.solidityPackedKeccak256(
-        ["uint256", "address", "address", "uint256", "uint256"],
-        [chainId, vaultAddress, recipient, withdrawalAmount, nonce]
-      );
-      
-      // Sign the message hash with the authorizer's private key
-      const signature = await owner.signMessage(ethers.getBytes(messageHash));
-      
-      // Perform withdrawal
-      await expect(
-        secureVault.withdraw(
-          recipient,
-          withdrawalAmount,
-          nonce,
-          signature
-        )
-      ).to.changeEtherBalance(user1, withdrawalAmount);
-      
-      // Check that the vault balance decreased
-      expect(await ethers.provider.getBalance(await secureVault.getAddress())).to.equal(vaultFunding - withdrawalAmount);
-    });
+    const totalDeposited = await vault.totalDeposited();
+    expect(totalDeposited).to.equal(depositValue);
   });
 
-  describe("rejects reused authorization (replay protection)", function () {
-    it("Should reject reused authorization (replay protection)", async function () {
-      // Fund the vault first
-      const vaultFunding = ethers.parseEther("5.0");
-      await owner.sendTransaction({
-        to: await secureVault.getAddress(),
-        value: vaultFunding
-      });
+  it("allows a single authorized withdrawal", async () => {
+    const amount = ethers.parseEther("0.5");
+    await deployer.sendTransaction({ to: vault.target, value: amount });
 
-      // Prepare authorization parameters
-      const withdrawalAmount = ethers.parseEther("1.0");
-      const recipient = user1.address;
-      const nonce = 1;
-      
-      // Create a proper signature by the authorizer (owner)
-      const chainId = await ethers.provider.getNetwork().then(net => net.chainId);
-      const vaultAddress = await secureVault.getAddress();
-      
-      // Create the message hash that would be signed
-      const messageHash = ethers.solidityPackedKeccak256(
-        ["uint256", "address", "address", "uint256", "uint256"],
-        [chainId, vaultAddress, recipient, withdrawalAmount, nonce]
-      );
-      
-      // Sign the message hash with the authorizer's private key
-      const signature = await owner.signMessage(ethers.getBytes(messageHash));
+    const auth = {
+      vault: vault.target,
+      recipient: recipient.address,
+      amount,
+      nonce: 1,
+      chainId: 31337
+    };
+    const signature = await signAuthorization(auth, signer);
 
-      // First withdrawal should succeed
-      await expect(
-        secureVault.withdraw(
-          recipient,
-          withdrawalAmount,
-          nonce,
-          signature
-        )
-      ).to.changeEtherBalance(user1, withdrawalAmount);
+    await expect(vault.withdraw(auth, signature)).to.changeEtherBalances(
+      [vault, recipient],
+      [amount * -1n, amount]
+    );
 
-      // Second withdrawal with same nonce should fail
-      await expect(
-        secureVault.withdraw(
-          recipient,
-          withdrawalAmount,
-          nonce, // Same nonce
-          signature
-        )
-      ).to.be.revertedWith("Authorization already used");
-    });
+    const hash = buildAuthHash(auth);
+    expect(await authorizationManager.consumed(hash)).to.equal(true);
+    expect(await vault.totalWithdrawn()).to.equal(amount);
+  });
+
+  it("rejects reused authorization", async () => {
+    const amount = ethers.parseEther("0.2");
+    await deployer.sendTransaction({ to: vault.target, value: amount });
+
+    const auth = {
+      vault: vault.target,
+      recipient: recipient.address,
+      amount,
+      nonce: 42,
+      chainId: 31337
+    };
+    const signature = await signAuthorization(auth, signer);
+
+    await vault.withdraw(auth, signature);
+    await expect(vault.withdraw(auth, signature)).to.be.reverted;
+  });
+
+  it("rejects signatures from wrong signer", async () => {
+    const amount = ethers.parseEther("0.3");
+    await deployer.sendTransaction({ to: vault.target, value: amount });
+
+    const auth = {
+      vault: vault.target,
+      recipient: recipient.address,
+      amount,
+      nonce: 7,
+      chainId: 31337
+    };
+
+    const badSignature = await signAuthorization(auth, deployer);
+    await expect(vault.withdraw(auth, badSignature)).to.be.revertedWithCustomError(
+      authorizationManager,
+      "InvalidSignature"
+    );
+  });
+
+  it("rejects authorization with wrong vault address", async () => {
+    const amount = ethers.parseEther("0.1");
+    await deployer.sendTransaction({ to: vault.target, value: amount });
+
+    const fakeVaultAddress = "0x0000000000000000000000000000000000000001";
+    const auth = {
+      vault: fakeVaultAddress,
+      recipient: recipient.address,
+      amount,
+      nonce: 8,
+      chainId: 31337
+    };
+
+    const signature = await signAuthorization(auth, signer);
+    await expect(vault.withdraw(auth, signature)).to.be.revertedWithCustomError(
+      vault,
+      "AuthorizationFailed"
+    );
+  });
+
+  it("rejects authorization with wrong chain ID", async () => {
+    const amount = ethers.parseEther("0.15");
+    await deployer.sendTransaction({ to: vault.target, value: amount });
+
+    const auth = {
+      vault: vault.target,
+      recipient: recipient.address,
+      amount,
+      nonce: 9,
+      chainId: 1 // Wrong chain (mainnet instead of hardhat)
+    };
+
+    const signature = await signAuthorization(auth, signer);
+    await expect(vault.withdraw(auth, signature)).to.be.revertedWithCustomError(
+      authorizationManager,
+      "ChainIdMismatch"
+    );
+  });
+
+  it("reverts if authorization is signed for a different chain", async () => {
+    const amount = ethers.parseEther("0.05");
+    await deployer.sendTransaction({ to: vault.target, value: amount });
+
+    const wrongChainId = 999;
+    const auth = {
+      vault: vault.target,
+      recipient: recipient.address,
+      amount,
+      nonce: 11,
+      chainId: wrongChainId
+    };
+
+    const signature = await signAuthorization(auth, signer);
+    await expect(vault.withdraw(auth, signature)).to.be.revertedWithCustomError(
+      authorizationManager,
+      "ChainIdMismatch"
+    );
+  });
+
+  it("rejects withdrawal with insufficient vault balance", async () => {
+    const depositAmount = ethers.parseEther("0.1");
+    const withdrawAmount = ethers.parseEther("0.5"); // More than deposited
+    await deployer.sendTransaction({ to: vault.target, value: depositAmount });
+
+    const auth = {
+      vault: vault.target,
+      recipient: recipient.address,
+      amount: withdrawAmount,
+      nonce: 10,
+      chainId: 31337
+    };
+
+    const signature = await signAuthorization(auth, signer);
+    await expect(vault.withdraw(auth, signature)).to.be.revertedWithCustomError(
+      vault,
+      "InsufficientVaultFunds"
+    );
   });
 });

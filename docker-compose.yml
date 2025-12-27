@@ -1,8 +1,8 @@
-version: '3.8'
-
 services:
   blockchain:
-    build: .
+    build:
+      context: .
+      dockerfile: ./docker/Dockerfile
     container_name: authorization-governed-vault
     ports:
       - "8545:8545"
@@ -15,7 +15,9 @@ services:
       - vault_network
 
   deployer:
-    build: .
+    build:
+      context: .
+      dockerfile: ./docker/Dockerfile
     container_name: vault-deployer
     depends_on:
       - blockchain
@@ -23,13 +25,15 @@ services:
       - .:/app
       - /app/node_modules
     working_dir: /app
+    environment:
+      - HARDHAT_NETWORK=blockchain
     command: >
-      sh -c "
+      sh -c '
       sleep 15 &&
-      echo 'Deploying contracts...' &&
-      npx hardhat run scripts/deploy.js --network localhost &&
-      echo 'Deployment completed!'
-      "
+      echo "Deploying contracts..." &&
+      npx hardhat run scripts/deploy.js --network docker &&
+      echo "Deployment completed!"
+      '
     networks:
       - vault_network
 
