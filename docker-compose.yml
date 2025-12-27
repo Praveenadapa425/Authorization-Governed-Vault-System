@@ -1,0 +1,38 @@
+version: '3.8'
+
+services:
+  blockchain:
+    build: .
+    container_name: authorization-governed-vault
+    ports:
+      - "8545:8545"
+    volumes:
+      - .:/app
+      - /app/node_modules
+    working_dir: /app
+    command: npx hardhat node
+    networks:
+      - vault_network
+
+  deployer:
+    build: .
+    container_name: vault-deployer
+    depends_on:
+      - blockchain
+    volumes:
+      - .:/app
+      - /app/node_modules
+    working_dir: /app
+    command: >
+      sh -c "
+      sleep 15 &&
+      echo 'Deploying contracts...' &&
+      npx hardhat run scripts/deploy.js --network localhost &&
+      echo 'Deployment completed!'
+      "
+    networks:
+      - vault_network
+
+networks:
+  vault_network:
+    driver: bridge
